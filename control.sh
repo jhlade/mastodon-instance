@@ -312,11 +312,7 @@ expected = ARGV.first.to_s.delete_prefix("v")
 conn = ActiveRecord::Base.lease_connection
 scalar = ->(sql) { conn.select_value(sql).to_i }
 out = []
-problems = 0
-report = lambda do |level, message|
-  problems += 1 if level == "!"
-  out << "[ #{level} ] #{message}"
-end
+report = ->(level, message) { out << "[ #{level} ] #{message}" }
 
 running = Mastodon::Version.to_s
 report.call("i", "#{Rails.configuration.x.local_domain}: Mastodon #{running}, PostgreSQL #{conn.select_value("SHOW server_version")}")
@@ -371,7 +367,6 @@ if conn.table_exists?(:fasp_providers) && conn.column_exists?(:fasp_providers, :
 end
 
 puts out
-exit(problems.zero? ? 0 : 1)
 RUBY
 }
 
@@ -380,7 +375,7 @@ mi_preflight() {
 	local dir="${_BACKUP_DIR}"
 	local db_bytes free_kb
 
-	dc exec -T web bin/rails runner "$(mi_preflight_rb)" "$(mi_env_value MASTODON_VER)" || status=1
+	mi_rails_report "$(mi_preflight_rb)" "$(mi_env_value MASTODON_VER)" || status=1
 
 	[ -d "${dir}" ] || dir="."
 	if ! db_bytes=$(dc exec -T postgresql sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT pg_database_size(current_database())"'); then
@@ -475,12 +470,26 @@ Sidekiq::RetrySet.new.select { |job| job.klass == "ActivityPub::DeliveryWorker" 
   .each { |host, count| report.call("i", "  retrying #{count} deliveries to #{host}") }
 
 puts out unless quiet && problems.zero?
-exit(problems.zero? ? 0 : 1)
 RUBY
 }
 
+# Run a Ruby report in the web container and turn its "[ ! ]" lines into the
+# exit status of this function. The script itself exits 0: podman compose
+# prints the whole command, script included, whenever it exits non-zero.
+mi_rails_report() {
+	local output
+
+	output=$(dc exec -T web bin/rails runner "$@") || return
+	if [ -n "${output}" ]; then
+		printf '%s\n' "${output}"
+	fi
+	if grep -q '^\[ ! \]' <<< "${output}"; then
+		return 1
+	fi
+}
+
 mi_fedcheck() {
-	dc exec -T web bin/rails runner "$(mi_fedcheck_rb)" "$@"
+	mi_rails_report "$(mi_fedcheck_rb)" "$@"
 }
 
 # RESTART DELIVERY TO A SERVER MARKED UNAVAILABLE
