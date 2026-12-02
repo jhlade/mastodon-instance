@@ -32,11 +32,30 @@ The command refuses to overwrite an existing backup. Set `BACKUP_DIR` to use
 a different destination.
 
 - Update to specific tag
-`./control.sh update <new mastodon version, ie. v4.7.0>`
+`./control.sh update <new mastodon version, ie. v4.7.0> [--defer-post]`
 
-The update command runs pre-deployment migrations with
-`SKIP_POST_DEPLOYMENT_MIGRATIONS=true`, restarts the application, runs the
-post-deployment migrations, and deploys the search index.
+The update command pulls the images, backs up PostgreSQL to
+`backup/YYYY-MM-DD-HHMMSS-before-<version>.dump`, runs pre-deployment
+migrations with `SKIP_POST_DEPLOYMENT_MIGRATIONS=true`, copies the static
+files, restarts the application, runs the post-deployment migrations, and
+deploys the search index. If a step before the restart fails, the running
+services stay on the old version and `MASTODON_VER` in `.env` is reverted.
+
+With `--defer-post` the update stops after the restart and the search index
+deployment, so the new version can be checked while a return to the old one
+is still possible (`./control.sh update <old version>`). Finish it with
+`./control.sh migrate`.
+
+- Run pending database migrations, including post-deployment ones
+`./control.sh migrate`
+
+- Check whether the instance is ready for an update (read-only)
+`./control.sh preflight`
+
+Reports the running version, pending migrations, an unfinished update,
+signing keys left in `accounts.private_key`, relays without a matching
+account, and free space for the backup. Exits with status 1 when action is
+needed.
 
 - Switch between Elasticsearch and OpenSearch
 `./control.sh search <elasticsearch|opensearch>`
@@ -70,6 +89,25 @@ so it fits cron (run from the instance directory), for example:
 resolves `web` and `streaming` at runtime, so the proxy follows containers
 whose address changed after a restart. To apply it on an existing instance run
 `./control.sh compose pull nginx-proxy` and `./control.sh restart`.
+
+**Update to 5.0.0 from 4.7.x:**
+Zero-downtime updates to 5.0 are supported only from 4.7. The images bundle
+Ruby, Node, libvips and FFmpeg; PostgreSQL 15, Valkey 9 and OpenSearch 2 /
+Elasticsearch 8 used here meet the 5.0 requirements. No Compose or nginx
+change is needed.
+
+The post-deployment migration `RemovePrivateKeyFromAccounts` drops
+`accounts.private_key` (signing keys moved to `keypairs` in 4.7). After it
+has run, going back to 4.7 means restoring the backup.
+
+1. `./control.sh preflight` must report no `[ ! ]`.
+2. `./control.sh update v5.0.0 --defer-post`
+3. Check the instance: web interface, posting, federation,
+   `./control.sh fedcheck`, Administration > Server Health.
+4. `./control.sh migrate` (do not wait long when the instance uses relays:
+   their backfill is a post-deployment migration).
+
+Relays are now added by their fediverse handle instead of the inbox URL.
 
 **Update to 4.3.0 from 4.2.x:**
 Run

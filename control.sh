@@ -145,22 +145,25 @@ mi_wipe() {
 }
 
 # BACKUP DATABASE
+# Optional argument: backup name without extension (default: YYYY-MM-DD).
+# Steps end with "|| return 1" because errexit is off when the caller tests
+# the result (mi_update_prepare runs inside "if !").
 mi_backup_pg() {
-	local backup_file="${_BACKUP_DIR}/$(date +%F).dump"
+	local backup_file="${_BACKUP_DIR}/${1:-$(date +%F)}.dump"
 	local temporary_file
 
-	mkdir -p "${_BACKUP_DIR}"
-	chmod 0700 "${_BACKUP_DIR}"
+	mkdir -p "${_BACKUP_DIR}" || return 1
+	chmod 0700 "${_BACKUP_DIR}" || return 1
 
 	if [ -e "${backup_file}" ]; then
 		echo "[ ! ] Backup already exists: ${backup_file}" >&2
 		return 1
 	fi
 
-	temporary_file=$(mktemp "${_BACKUP_DIR}/.mastodon-backup.XXXXXX")
+	temporary_file=$(mktemp "${_BACKUP_DIR}/.mastodon-backup.XXXXXX") || return 1
 	echo "[ i ] Backing up PostgreSQL to ${backup_file}..."
 	if dc exec -T postgresql sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > "${temporary_file}"; then
-		mv "${temporary_file}" "${backup_file}"
+		mv "${temporary_file}" "${backup_file}" || return 1
 		echo "[ i ] Backup complete: ${backup_file}"
 	else
 		rm -f "${temporary_file}"
@@ -200,26 +203,165 @@ mi_search_backend() {
 }
 
 # UPDATE MASTODON
-mi_update() {
-	mi_set_env_value MASTODON_VER "\"$1\""
+# Everything before the restart leaves the running services on the old
+# version. Pre-deployment migrations are compatible with the old code, so a
+# failure here only needs MASTODON_VER reverted (see mi_update).
+mi_update_prepare() {
+	local version="$1"
 
-	echo "[ i ] Pulling Mastodon $1..."
-	dc pull web streaming sidekiq control nginx-proxy
-	dc up -d postgresql redis redis-cache elasticsearch
+	echo "[ i ] Pulling Mastodon ${version}..."
+	dc pull web streaming sidekiq control nginx-proxy || return 1
+	dc up -d postgresql redis redis-cache elasticsearch || return 1
 	sleep 10
-	dc run --rm -u root control bash -c "shopt -s extglob
-cp -r /mastodon/public/!(system) /web/"
+	mi_backup_pg "$(date +%F-%H%M%S)-before-${version}" || return 1
 	echo "[ i ] Running pre-deployment database migrations..."
-	dc run --rm -e SKIP_POST_DEPLOYMENT_MIGRATIONS=true control bundle exec rails db:migrate
+	dc run --rm -e SKIP_POST_DEPLOYMENT_MIGRATIONS=true control bundle exec rails db:migrate || return 1
+	echo "[ i ] Copying static files..."
+	dc run --rm -u root control bash -c "shopt -s extglob
+cp -r /mastodon/public/!(system) /web/" || return 1
+}
+
+mi_post_migrate() {
+	echo "[ i ] Running post-deployment database migrations..."
+	dc run --rm control bundle exec rails db:migrate
+}
+
+mi_search_deploy() {
+	echo "[ i ] Deploying the search index..."
+	dc run --rm control bin/tootctl search deploy
+}
+
+mi_update() {
+	local version="$1"
+	local defer_post="${2:-}"
+	local previous
+
+	previous=$(mi_env_value MASTODON_VER)
+	mi_set_env_value MASTODON_VER "\"${version}\""
+
+	if ! mi_update_prepare "${version}"; then
+		mi_set_env_value MASTODON_VER "\"${previous}\""
+		echo "[ ! ] Update to ${version} failed; running services were not restarted." >&2
+		echo "      MASTODON_VER reverted to ${previous}." >&2
+		return 1
+	fi
+
 	echo "[ i ] Restarting Mastodon services..."
 	dc up -d
 	sleep 10
 	mi_refresh_nginx
-	echo "[ i ] Running post-deployment database migrations..."
-	dc run --rm control bundle exec rails db:migrate
-	echo "[ i ] Deploying the search index..."
-	dc run --rm control bin/tootctl search deploy
+
+	if [ "${defer_post}" = "--defer-post" ]; then
+		mi_search_deploy
+		echo "[ i ] Post-deployment migrations deferred. Check the instance, then run:"
+		echo "      ./control.sh migrate"
+		echo "      Until then you can return with: ./control.sh update ${previous}"
+		return
+	fi
+
+	mi_post_migrate
+	mi_search_deploy
 	echo "[ i ] Update complete."
+}
+
+# PRE-UPDATE CHECKS (read-only)
+# Report what would make the update to v5.0 unsafe: pending migrations, an
+# unfinished update, signing keys still in accounts.private_key (v5.0 drops
+# the column), relays the v5.0 backfill would delete, and backup space.
+# Exits 1 when action is needed.
+mi_preflight_rb() {
+	cat <<'RUBY'
+Rails.logger.level = Logger::WARN
+
+expected = ARGV.first.to_s.delete_prefix("v")
+conn = ActiveRecord::Base.lease_connection
+scalar = ->(sql) { conn.select_value(sql).to_i }
+out = []
+problems = 0
+report = lambda do |level, message|
+  problems += 1 if level == "!"
+  out << "[ #{level} ] #{message}"
+end
+
+running = Mastodon::Version.to_s
+report.call("i", "#{Rails.configuration.x.local_domain}: Mastodon #{running}, PostgreSQL #{conn.select_value("SHOW server_version")}")
+if expected.present? && expected != running.sub(/\+.*/, "")
+  report.call("!", "MASTODON_VER in .env is v#{expected}, but web runs #{running} -> finish or rerun the last update")
+end
+
+pending = ActiveRecord::Base.connection_pool.migration_context.pending_migration_versions
+if pending.any?
+  report.call("!", "#{pending.size} pending migration(s), oldest #{pending.min} -> ./control.sh migrate")
+else
+  report.call("i", "all migrations applied")
+end
+
+if conn.table_exists?(:keypairs)
+  if conn.column_exists?(:accounts, :private_key)
+    leftover = scalar.call("SELECT count(*) FROM accounts WHERE private_key IS NOT NULL")
+    if leftover.positive?
+      report.call("!", "#{leftover} account(s) still keep a signing key in accounts.private_key, which v5.0 deletes -> do not update, investigate first")
+    else
+      report.call("i", "no signing keys left in accounts.private_key")
+    end
+  end
+
+  without = scalar.call(<<~SQL)
+    SELECT count(*) FROM accounts a
+    WHERE a.domain IS NULL
+      AND NOT EXISTS (SELECT 1 FROM keypairs k WHERE k.account_id = a.id AND k.private_key IS NOT NULL)
+  SQL
+  report.call("!", "#{without} local account(s) have no signing key in keypairs") if without.positive?
+else
+  report.call("!", "table keypairs is missing -> update to v4.7.x first")
+end
+
+if conn.table_exists?(:relays)
+  relays = scalar.call("SELECT count(*) FROM relays")
+  report.call("i", "relays: #{relays} (v5.0 backfills them in a post-deployment migration; do not defer it for long)") if relays.positive?
+
+  not_backfilled = conn.column_exists?(:relays, :account_id) ? "r.account_id IS NULL" : "TRUE"
+  conn.select_values(<<~SQL).each do |inbox_url|
+    SELECT r.inbox_url FROM relays r
+    WHERE #{not_backfilled}
+      AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.inbox_url = r.inbox_url)
+  SQL
+    report.call("!", "relay #{inbox_url} has no matching account; the v5.0 migration deletes it -> note it and add it again by handle afterwards")
+  end
+end
+
+if conn.table_exists?(:fasp_providers) && conn.column_exists?(:fasp_providers, :capabilities)
+  fasp = scalar.call("SELECT count(*) FROM fasp_providers")
+  report.call("i", "#{fasp} FASP provider(s): returning to v4.7 after the v5.0 pre-deployment migrations breaks them") if fasp.positive?
+end
+
+puts out
+exit(problems.zero? ? 0 : 1)
+RUBY
+}
+
+mi_preflight() {
+	local status=0
+	local dir="${_BACKUP_DIR}"
+	local db_bytes free_kb
+
+	dc exec -T web bin/rails runner "$(mi_preflight_rb)" "$(mi_env_value MASTODON_VER)" || status=1
+
+	[ -d "${dir}" ] || dir="."
+	if ! db_bytes=$(dc exec -T postgresql sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT pg_database_size(current_database())"'); then
+		echo "[ ! ] Could not read the database size"
+		return 1
+	fi
+	free_kb=$(df -Pk "${dir}" | awk 'NR == 2 { print $4 }')
+
+	if [ $((free_kb * 1024)) -lt "${db_bytes}" ]; then
+		echo "[ ! ] Backup space: $((free_kb / 1024)) MiB free in ${dir}, database is $((db_bytes / 1048576)) MiB"
+		status=1
+	else
+		echo "[ i ] Backup space: $((free_kb / 1024)) MiB free in ${dir}, database is $((db_bytes / 1048576)) MiB"
+	fi
+
+	return "${status}"
 }
 
 # FEDERATION HEALTH CHECK
@@ -464,9 +606,18 @@ case "${1:-}" in
 		mi_wipe
 	;;
   update)
-  		[ $# -ne 2 ] && { echo "Usage: $0 update <mastodon version>"; exit 1; }
-  		mi_update "$2"
+  		case "$#:${3:-}" in
+  			2:|3:--defer-post) mi_update "$2" "${3:-}" ;;
+  			*) echo "Usage: $0 update <mastodon version> [--defer-post]"; exit 1 ;;
+  		esac
   	;;
+  migrate)
+		mi_post_migrate
+		echo "[ i ] Migrations complete."
+	;;
+  preflight)
+		mi_preflight
+	;;
   backup)
   		mi_backup_pg
     ;;
@@ -499,7 +650,7 @@ case "${1:-}" in
   		mi_prepare "$2" "$3" "$4"
   	;;
   *)
-  echo "Usage: $0 {start|stop|restart|wipe|update <mastodon version>|search <elasticsearch|opensearch>|fedcheck [--quiet]|fedreset <domain>|compose <arguments...>|init|backup}"
+  echo "Usage: $0 {start|stop|restart|wipe|update <mastodon version> [--defer-post]|migrate|preflight|search <elasticsearch|opensearch>|fedcheck [--quiet]|fedreset <domain>|compose <arguments...>|init|backup}"
   exit 1
   ;;
 esac
