@@ -10,6 +10,36 @@ implementation can be overridden for any command, for example with
 `COMPOSE_CMD=docker-compose ./control.sh start`, or
 `COMPOSE_CMD=podman-compose ./control.sh start`.
 
+**Instance configuration:**
+Everything specific to one instance stays out of git, so `git pull` updates
+the tooling without touching it:
+
+- `.env`: `MASTODON_VER` (written by `update`), `SEARCH_BACKEND`, and
+  optionally `PROXY_BIND` (default `8001`), `POSTGRES_IMAGE` (default
+  `postgres:15-alpine`) and `SEARCH_IMAGE`; see `.env.example`
+- `env/smtp.env` (see `env/smtp.env.example`), `env/app.env`, `env/db.env`
+- `docker-compose.local.yml`: optional Compose overrides, applied last
+- `data/`, `backup/`
+
+`init` creates `.env` and `env/smtp.env` from the examples; other commands
+stop when they are missing.
+
+To put an existing instance directory under git without touching its
+configuration or data, run in that directory (keep the directory name: it
+is the Compose project name):
+
+```
+git init -b master
+git remote add origin https://github.com/jhlade/mastodon-instance.git
+git fetch origin
+git reset origin/master
+git branch -u origin/master
+```
+
+`git status` then lists the tracked files that differ from the repository.
+Move instance-specific values into the files above, then run
+`git checkout -- .`.
+
 **Usage:**
 
 - Create a new instance

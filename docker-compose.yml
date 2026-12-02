@@ -5,7 +5,7 @@ services:
     image: nginx:stable
     restart: always
     ports:
-      - "8001:80"
+      - "${PROXY_BIND:-8001}:80"
     environment:
       # Fill NGINX_LOCAL_RESOLVERS from /etc/resolv.conf and substitute only
       # NGINX_* variables, so nginx's own $variables stay untouched.
@@ -23,7 +23,7 @@ services:
 
   postgresql:
     restart: always
-    image: postgres:15-alpine
+    image: '${POSTGRES_IMAGE:-postgres:15-alpine}'
     shm_size: 256mb
     networks:
       - internal_network

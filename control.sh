@@ -5,6 +5,8 @@ set -Eeuo pipefail
 _DATA="./data"
 _BACKUP_DIR="${BACKUP_DIR:-./backup}"
 _PROJECT_ENV="./.env"
+_SMTP_ENV="./env/smtp.env"
+_LOCAL_COMPOSE="./docker-compose.local.yml"
 
 declare -a _DC
 declare -a _COMPOSE_FILES
@@ -67,6 +69,38 @@ mi_configure_search_backend() {
 
 	_SEARCH_BACKEND="${backend}"
 	_COMPOSE_FILES=(-f ./docker-compose.yml -f "${backend_file}")
+
+	# Untracked instance-specific additions, applied last
+	if [ -f "${_LOCAL_COMPOSE}" ]; then
+		_COMPOSE_FILES+=(-f "${_LOCAL_COMPOSE}")
+	fi
+}
+
+# LOCAL CONFIGURATION
+# .env and env/smtp.env belong to the instance and are not tracked. init
+# creates them from the examples; other commands refuse to run without them,
+# so an instance never starts on default settings by mistake.
+mi_check_local_config() {
+	local command="$1"
+	local file
+
+	for file in "${_PROJECT_ENV}" "${_SMTP_ENV}"; do
+		[ -f "${file}" ] && continue
+
+		case "${command}" in
+			init|prepare)
+				mkdir -p "$(dirname "${file}")"
+				cp "${file}.example" "${file}"
+				chmod 0600 "${file}"
+				echo "[ i ] Created ${file} from ${file}.example"
+				;;
+			*)
+				echo "[ ! ] Missing ${file}" >&2
+				echo "      Restore the instance's copy, or create it from ${file}.example." >&2
+				exit 1
+				;;
+		esac
+	done
 }
 
 mi_detect_compose() {
@@ -101,6 +135,7 @@ dc() {
 	"${_DC[@]}" "${_COMPOSE_FILES[@]}" "$@"
 }
 
+mi_check_local_config "${1:-}"
 mi_detect_compose
 mi_configure_search_backend "${SEARCH_BACKEND:-$(mi_env_value SEARCH_BACKEND)}"
 

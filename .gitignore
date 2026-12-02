@@ -3,3 +3,8 @@ backup/
 !data/.placeholder
 db.env
 app.env
+
+# Instance configuration (examples are tracked as *.example)
+.env
+env/smtp.env
+docker-compose.local.yml
